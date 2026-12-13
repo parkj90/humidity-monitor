@@ -10,6 +10,7 @@
 
 #include "cJSON.h"
 #include "esp_event.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
@@ -72,6 +73,29 @@
 #define MONITOR_READING_MAX_INTERVAL_S    60
 #define MONITOR_READING_MIN_INTERVAL_S    1
 
+// API Endpoint
+#define SERVER_HOST                       CONFIG_SERVER_HOST
+_Static_assert(sizeof(SERVER_HOST) > 1, "SERVER_HOST must not be empty");
+
+#define SERVER_PORT                       CONFIG_SERVER_PORT
+
+#define SERVER_MONITOR_ID                 CONFIG_SERVER_MONITOR_ID
+#define SERVER_MONITOR_ID_MAX_LEN         64
+_Static_assert(sizeof(SERVER_MONITOR_ID) > 1 &&
+               sizeof(SERVER_MONITOR_ID) <= SERVER_MONITOR_ID_MAX_LEN + 1,
+               "SERVER_MONITOR_ID must be 1 to 64 characters");
+#define SERVER_PATH                       "/monitors/" SERVER_MONITOR_ID "/readings"
+
+// HTTP
+#define HTTP_OUTPUT_BUFFER_MAX_BYTES      512
+#define HTTP_STATUS_CREATED               201
+#define HTTP_STATUS_INTERNAL_SERVER_ERROR 500
+#define HTTP_STATUS_REQUEST_TIMEOUT       408
+#define HTTP_MAX_FAILURES                 6
+#define HTTP_MAX_REJECTIONS               12
+#define ESP_ERR_HTTP_SERVER               (ESP_ERR_HTTP_BASE + 0x100) // 5XX, worth retrying
+#define ESP_ERR_HTTP_REJECTED             (ESP_ERR_HTTP_BASE + 0x101) // invalid request, do not retry
+
 // SNTP
 #define SNTP_SYNC_TIMEOUT_MS              10000
 #define SNTP_SYNC_MAX_RETRIES             6
@@ -127,6 +151,9 @@ static const char *MONITOR_TAG = "Monitor";
 static const char *WIFI_TAG = "WiFi";
 static EventGroupHandle_t s_wifi_event_group;
 static esp_timer_handle_t s_wifi_retry_timer;
+
+static const char *HTTP_TAG = "HTTP";
+static esp_http_client_handle_t s_http_client;
 
 static const char *SNTP_SYNC_TAG = "SNTP Sync";
 
@@ -652,6 +679,72 @@ fail:
     return NULL;
 }
 
+static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+{
+    static int output_len;
+    switch(evt->event_id) {
+        case HTTP_EVENT_ERROR:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ERROR");
+            break;
+        case HTTP_EVENT_ON_CONNECTED:
+            output_len = 0;
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_CONNECTED");
+            break;
+        case HTTP_EVENT_HEADERS_SENT:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_HEADERS_SENT");
+            break;
+        case HTTP_EVENT_ON_HEADER:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_HEADER, key=%s, value=%s", evt->header_key, evt->header_value);
+            break;
+        case HTTP_EVENT_ON_HEADERS_COMPLETE:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_HEADERS_COMPLETE");
+            break;
+        case HTTP_EVENT_ON_STATUS_CODE:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_STATUS_CODE");
+            break;
+        case HTTP_EVENT_ON_DATA:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_DATA, len=%d", evt->data_len);
+            int copy_len = MIN(evt->data_len, (HTTP_OUTPUT_BUFFER_MAX_BYTES - output_len));
+            if (evt->data_len > 0 && copy_len < evt->data_len) {
+                ESP_LOGW(HTTP_TAG, "Insufficient output buffer available for server response body");
+            }
+            if (copy_len) {
+                memcpy(evt->user_data + output_len, evt->data, copy_len);
+                output_len += copy_len;
+            }
+            break;
+        case HTTP_EVENT_ON_FINISH:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_ON_FINISH");
+            output_len = 0;
+            break;
+        case HTTP_EVENT_DISCONNECTED:
+            ESP_LOGD(HTTP_TAG, "HTTP_EVENT_DISCONNECTED");
+            output_len = 0;
+            break;
+        default:
+            ESP_LOGW(HTTP_TAG, "Handling unexpected event: %d", evt->event_id);
+            break;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t http_client_init(void)
+{
+    esp_http_client_config_t config = {
+        .host = SERVER_HOST,
+        .port = SERVER_PORT,
+        .path = SERVER_PATH,
+        .method = HTTP_METHOD_POST,
+        .event_handler = http_event_handler,
+        .keep_alive_enable = false,
+    };
+    s_http_client = esp_http_client_init(&config);
+    if (s_http_client == NULL) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t monitor_reading_send(const monitor_reading_t *reading)
 {
     cJSON *reading_cJSON = monitor_reading_to_cJSON(reading);
@@ -673,13 +766,53 @@ static esp_err_t monitor_reading_send(const monitor_reading_t *reading)
         ESP_LOGE(MONITOR_TAG, "Failed to send reading while waiting for wifi connection");
         goto cleanup;
     }
-
     ESP_LOGD(MONITOR_TAG, "Connection is up. Sending reading");
-    // TODO Send Reading
+
+    char response_buffer[HTTP_OUTPUT_BUFFER_MAX_BYTES + 1] = {0};
+    esp_http_client_set_user_data(s_http_client, response_buffer);
+    esp_http_client_set_header(s_http_client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(s_http_client, reading_string, strlen(reading_string));
+
+    ret = esp_http_client_perform(s_http_client);
+    if (ret != ESP_OK) {
+        ESP_LOGE(HTTP_TAG, "HTTP POST request failed: %s", esp_err_to_name(ret));
+        goto cleanup;
+    }
+
+    int status = esp_http_client_get_status_code(s_http_client);
+    if (status != HTTP_STATUS_CREATED) {
+        ESP_LOGE(HTTP_TAG, "HTTP POST returned invalid status code: %d", status);
+        ESP_LOGE(HTTP_TAG, "Server response body: %s", response_buffer);
+        ret = (status == HTTP_STATUS_REQUEST_TIMEOUT || status >= HTTP_STATUS_INTERNAL_SERVER_ERROR)
+            ? ESP_ERR_HTTP_SERVER
+            : ESP_ERR_HTTP_REJECTED;
+        goto cleanup;
+    }
+    ESP_LOGD(MONITOR_TAG, "Reading successfully sent");
 
 cleanup:
     cJSON_free(reading_string);
+    esp_http_client_set_user_data(s_http_client, NULL);
+    esp_http_client_set_post_field(s_http_client, NULL, 0);
     return ret;
+}
+
+static bool monitor_reading_send_err_is_transient(esp_err_t err)
+{
+    switch (err) {
+        case ESP_ERR_HTTP_CONNECT:
+        case ESP_ERR_HTTP_FETCH_HEADER:
+        case ESP_ERR_HTTP_CONNECTING:
+        case ESP_ERR_HTTP_WRITE_DATA:
+        case ESP_ERR_HTTP_EAGAIN:
+        case ESP_ERR_HTTP_READ_TIMEOUT:
+        case ESP_ERR_HTTP_INCOMPLETE_DATA:
+        case ESP_ERR_HTTP_CONNECTION_CLOSED:
+        case ESP_ERR_HTTP_SERVER:
+            return true;
+        default:
+            return false;
+    }
 }
 
 void app_main(void)
@@ -691,6 +824,9 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
     ESP_LOGI(MONITOR_TAG, "NVS initialized successfully");
+
+    ESP_ERROR_CHECK(http_client_init());
+    ESP_LOGI(MONITOR_TAG, "HTTP client initialized successfully");
 
     wifi_init_sta();
     ESP_LOGI(MONITOR_TAG, "WiFi initialized successfully");
@@ -722,6 +858,8 @@ void app_main(void)
     ESP_LOGI(MONITOR_TAG, "AHT20 initialized successfully");
 
     uint8_t retry_count = 0;
+    uint8_t http_failure_count = 0;
+    uint8_t http_rejection_count = 0;
     while (1) {
         monitor_reading_t reading;
         ret = monitor_reading_take(dev_handle, &reading);
@@ -752,8 +890,10 @@ void app_main(void)
          * instead of skipping monitor_reading_send() and losing measured data.
          */
         ret = monitor_reading_send(&reading);
+
         if (ret == ESP_ERR_TIMEOUT) {
             ESP_LOGW(MONITOR_TAG, "WiFi not available, skipping send");
+            continue;
         } else if (ret == ESP_ERR_WIFI_PASSWORD) {
             ESP_LOGE(
                 MONITOR_TAG,
@@ -762,10 +902,30 @@ void app_main(void)
             );
             vTaskDelay(pdMS_TO_TICKS(MONITOR_AUTH_RESTART_DELAY_MS));
             esp_restart();
+        } else if (monitor_reading_send_err_is_transient(ret)) {
+            http_failure_count++;
+            ESP_LOGW(MONITOR_TAG, "HTTP send failed, reading dropped (%d/%d)", http_failure_count, HTTP_MAX_FAILURES);
+            if (http_failure_count >= HTTP_MAX_FAILURES) {
+                ESP_LOGE(MONITOR_TAG, "Max consecutive HTTP failures reached. Restarting");
+                vTaskDelay(pdMS_TO_TICKS(MONITOR_RESTART_DELAY_MS));
+                esp_restart();
+            }
+            continue;
+        } else if (ret == ESP_ERR_HTTP_REJECTED) {
+            http_rejection_count++;
+            ESP_LOGE(MONITOR_TAG, "HTTP send rejected, reading dropped (%d/%d)", http_rejection_count, HTTP_MAX_REJECTIONS);
+            if (http_rejection_count >= HTTP_MAX_REJECTIONS) {
+                ESP_LOGE(MONITOR_TAG, "Max consecutive HTTP rejections reached. Restarting");
+                vTaskDelay(pdMS_TO_TICKS(MONITOR_RESTART_DELAY_MS));
+                esp_restart();
+            }
+            continue;
         } else if (ret != ESP_OK) {
             ESP_LOGE(MONITOR_TAG, "Send measurement failed (%s). Restarting", esp_err_to_name(ret));
             vTaskDelay(pdMS_TO_TICKS(MONITOR_RESTART_DELAY_MS));
             esp_restart();
         }
+        http_failure_count = 0;
+        http_rejection_count = 0;
     }
 }

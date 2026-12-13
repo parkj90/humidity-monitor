@@ -76,6 +76,31 @@ menu "Humidity Monitor Configuration"
 
     endmenu
 
+    menu "Server"
+
+        config SERVER_HOST
+            string "Host"
+            default ""
+            help
+                Domain or IP address of the humidity-monitor server.
+                Required: the build fails while this is empty.
+
+        config SERVER_PORT
+            int "Port"
+            range 1 65535
+            default 8080
+            help
+                TCP port the server listens on.
+
+        config SERVER_MONITOR_ID
+            string "Server Monitor ID"
+            default "monitor-1"
+            help
+                Identifier used in the server path /monitors/<id>/readings.
+                Must match ^[a-z0-9-]{1,64}$
+
+    endmenu
+
     menu "AHT20"
 
         config AHT20_SCL_GPIO
