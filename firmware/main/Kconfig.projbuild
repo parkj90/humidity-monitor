@@ -36,6 +36,14 @@ menu "Humidity Monitor Configuration"
             help
                 password identifier for SAE H2E
 
+        config WIFI_AUTH_MAX_FAILURES
+            int "Maximum auth failures"
+            range 1 WIFI_MAX_RETRIES
+            default 5
+            help
+                Cumulative auth failures since the last successful connection.
+                Reaching the limit is treated as an invalid password.
+
         config WIFI_MAX_RETRIES
             int "Maximum retries"
             default 30

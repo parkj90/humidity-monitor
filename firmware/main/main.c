@@ -30,6 +30,7 @@
 #define WIFI_CONNECTED_BIT       BIT0
 #define WIFI_FAIL_BIT            BIT1
 #define WIFI_AUTH_FAIL_BIT       BIT2
+#define WIFI_AUTH_MAX_FAILURES   CONFIG_WIFI_AUTH_MAX_FAILURES
 #define WIFI_MAX_RETRIES         CONFIG_WIFI_MAX_RETRIES
 #define WIFI_RETRY_INIT_DELAY_MS 1000
 #define WIFI_RETRY_MAX_DELAY_MS  CONFIG_WIFI_MAX_RETRY_DELAY_MS
@@ -166,6 +167,7 @@ static void wifi_event_handler(
     void *event_data)
 {
     static int retry_num = 0;
+    static int auth_failures = 0;
     static uint64_t retry_delay_ms = WIFI_RETRY_INIT_DELAY_MS;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -182,6 +184,7 @@ static void wifi_event_handler(
 
         retry_num = 0;
         retry_delay_ms = WIFI_RETRY_INIT_DELAY_MS;
+        auth_failures = 0;
 
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -191,9 +194,12 @@ static void wifi_event_handler(
 
         if (data_disconnected->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
             data_disconnected->reason == WIFI_REASON_AUTH_FAIL) {
-            ESP_LOGE(WIFI_TAG, "Authentication failure detected");
-            xEventGroupSetBits(s_wifi_event_group, WIFI_AUTH_FAIL_BIT);
-            return;
+            auth_failures++;
+            ESP_LOGE(WIFI_TAG, "Possible authentication failure detected (%d/%d)", auth_failures, WIFI_AUTH_MAX_FAILURES);
+            if (auth_failures >= WIFI_AUTH_MAX_FAILURES) {
+                xEventGroupSetBits(s_wifi_event_group, WIFI_AUTH_FAIL_BIT);
+                return;
+            }
         }
 
         if (retry_num < WIFI_MAX_RETRIES) {
